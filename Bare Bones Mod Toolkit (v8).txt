@@ -1,0 +1,1357 @@
+#!/usr/bin/env python3
+"""
+Civilization V: Brave New World - Mod Development Toolkit
+Version 3.4 - scaffold generator with stronger config compatibility and validation
+
+This is a scaffold generator for custom civilization projects.
+It creates starter files that are meant to be reviewed and customized before release.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+import tempfile
+import unicodedata
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Sequence, Tuple
+
+
+# ============================================================
+# DATA MODELS
+# ============================================================
+
+
+@dataclass
+class UniqueUnit:
+    name: str
+    replaces_class: str
+    base_type: str
+    description: str
+    copy_free_promotions: bool = True
+    copy_ai_types: bool = True
+    copy_flavors: bool = True
+    copy_class_upgrades: bool = True
+    copy_resource_requirements: bool = True
+
+
+@dataclass
+class UniqueBuilding:
+    name: str
+    replaces_class: str
+    base_type: str
+    description: str
+    copy_yield_changes: bool = True
+    copy_flavors: bool = True
+    copy_specialist_yields: bool = True
+    copy_classes_needed_in_city: bool = True
+
+
+@dataclass
+class LeaderFlavor:
+    flavor_type: str
+    value: int
+
+
+@dataclass
+class ModConfig:
+    config_version: int = 1
+    mod_name: str = ""
+    author: str = ""
+    description: str = ""
+    mod_id: str = ""
+    civ_name: str = ""
+    civ_adjective: str = ""
+    capital_name: str = ""
+    leader_name: str = ""
+    trait_name: str = ""
+    trait_desc: str = ""
+    trait_trigger: str = ""
+    trait_requires_lua: bool = False
+    start_region_priority: str = ""
+    start_along_ocean: bool = False
+    city_names: List[str] = field(default_factory=list)
+    spy_names: List[str] = field(default_factory=list)
+    units: List[UniqueUnit] = field(default_factory=list)
+    buildings: List[UniqueBuilding] = field(default_factory=list)
+    leader_flavors: List[LeaderFlavor] = field(default_factory=list)
+    use_lua: bool = False
+    output_root: str = ""
+
+
+# ============================================================
+# CONSTANTS
+# ============================================================
+
+CURRENT_CONFIG_VERSION = 1
+
+DEFAULT_FLAVORS: Sequence[Tuple[str, int]] = (
+    ("FLAVOR_OFFENSE", 5),
+    ("FLAVOR_DEFENSE", 5),
+    ("FLAVOR_CITY_DEFENSE", 5),
+    ("FLAVOR_MILITARY_TRAINING", 5),
+    ("FLAVOR_RECON", 5),
+    ("FLAVOR_RANGED", 5),
+    ("FLAVOR_MOBILE", 5),
+    ("FLAVOR_NAVAL", 5),
+    ("FLAVOR_NAVAL_RECON", 5),
+    ("FLAVOR_NAVAL_GROWTH", 5),
+    ("FLAVOR_NAVAL_TILE_IMPROVEMENT", 5),
+    ("FLAVOR_WATER_CONNECTION", 5),
+    ("FLAVOR_EXPANSION", 5),
+    ("FLAVOR_GROWTH", 5),
+    ("FLAVOR_TILE_IMPROVEMENT", 5),
+    ("FLAVOR_INFRASTRUCTURE", 5),
+    ("FLAVOR_PRODUCTION", 5),
+    ("FLAVOR_GOLD", 5),
+    ("FLAVOR_SCIENCE", 5),
+    ("FLAVOR_CULTURE", 5),
+    ("FLAVOR_HAPPINESS", 5),
+    ("FLAVOR_GREAT_PEOPLE", 5),
+    ("FLAVOR_WONDER", 5),
+    ("FLAVOR_RELIGION", 5),
+    ("FLAVOR_DIPLOMACY", 5),
+    ("FLAVOR_SPACESHIP", 5),
+    ("FLAVOR_NUKE", 5),
+    ("FLAVOR_USE_NUKE", 5),
+    ("FLAVOR_ESPIONAGE", 5),
+    ("FLAVOR_AIRLIFT", 5),
+    ("FLAVOR_I_TRADE_DESTINATION", 5),
+    ("FLAVOR_I_TRADE_ORIGIN", 5),
+    ("FLAVOR_I_SEA_TRADE_ROUTE", 5),
+    ("FLAVOR_I_LAND_TRADE_ROUTE", 5),
+    ("FLAVOR_ARCHAEOLOGY", 5),
+    ("FLAVOR_AIR_CARRIER", 5),
+)
+
+VALID_FLAVOR_TYPES = {name for name, _ in DEFAULT_FLAVORS}
+
+PLACEHOLDER_PATTERNS = (
+    re.compile(r"\[REPLACE_WITH_[A-Z0-9_]+\]", re.IGNORECASE),
+    re.compile(r"\bTODO\b", re.IGNORECASE),
+    re.compile(r"\b(?:Icon|Art|Image|Leader|Map|DOM)?Placeholder(?:\.dds|\.xml)?\b", re.IGNORECASE),
+)
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+
+def _strip_to_fields(cls, row: dict) -> dict:
+    known = set(cls.__dataclass_fields__.keys())
+    return {k: v for k, v in row.items() if k in known}
+
+
+def _safe_load_rows(cls, rows: list, label: str) -> list:
+    result = []
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            print(
+                f"Warning: Skipping malformed {label} entry at index {i} "
+                f"(expected dict, got {type(row).__name__})."
+            )
+            continue
+        try:
+            result.append(cls(**_strip_to_fields(cls, row)))
+        except TypeError as exc:
+            print(f"Warning: Skipping invalid {label} entry at index {i}: {exc}")
+    return result
+
+
+def normalize_ascii(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    return normalized.encode("ascii", "ignore").decode("ascii")
+
+
+def sanitize_for_filename(text: str) -> str:
+    """Return a filesystem-safe lowercase slug. Not for BNW DB identifiers."""
+    slug = re.sub(r"[-\s]+", "_", normalize_ascii(text).strip().lower())
+    return re.sub(r"[^a-z0-9_]", "", slug)
+
+
+def normalize_spaces(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip())
+
+
+def validate_ascii_identifier_source(label: str, text: str) -> None:
+    ascii_text = normalize_ascii(text)
+    if not ascii_text.strip():
+        raise ValueError(
+            f"{label} {text!r} contains no ASCII-compatible characters. "
+            "Use a romanized or ASCII-friendly identifier source."
+        )
+
+
+def make_db_tag(prefix: str, text: str) -> str:
+    """Return a BNW-style DB identifier and fail on degenerate input."""
+    raw = normalize_ascii(normalize_spaces(text))
+    clean_text = re.sub(r"[-\s]+", "_", raw.upper())
+    clean_text = re.sub(r"[^A-Z0-9_]", "", clean_text)
+    if not clean_text:
+        raise ValueError(f"Cannot derive a valid DB tag from input: {text!r}")
+    return f"{prefix.upper()}_{clean_text}"
+
+
+def make_txt_key(category: str, text: str, suffix: str = "") -> str:
+    """Return a TXT_KEY identifier without double-prefixing."""
+    raw = normalize_ascii(normalize_spaces(text))
+    clean_text = re.sub(r"[-\s]+", "_", raw.upper())
+    clean_text = re.sub(r"[^A-Z0-9_]", "", clean_text)
+    if not clean_text:
+        raise ValueError(f"Cannot derive a TXT_KEY from input: {text!r}")
+    base = f"TXT_KEY_{category.upper()}_{clean_text}"
+    if suffix:
+        clean_suffix = re.sub(r"[^A-Z0-9_]", "", suffix.upper())
+        return f"{base}_{clean_suffix}"
+    return base
+
+
+def escape_xml(text: str) -> str:
+    return html.escape(text, quote=True)
+
+
+def quote_sql(text: str) -> str:
+    """Escape a value for use inside a SQLite single-quoted string literal."""
+    return text.replace("'", "''")
+
+
+def generate_md5(content: str) -> str:
+    return hashlib.md5(content.encode("utf-8")).hexdigest()
+
+
+def modinfo_key(config: ModConfig) -> str:
+    return f"{sanitize_for_filename(config.mod_name)}.modinfo"
+
+
+# ============================================================
+# INPUT HELPERS
+# ============================================================
+
+
+def collect_string(prompt: str, required: bool = True, default: str = "") -> str:
+    prompt_text = f"{prompt} [{default}]: " if default else f"{prompt}: "
+    while True:
+        try:
+            value = input(prompt_text).strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nSetup cancelled.")
+            sys.exit(1)
+        if not value and default:
+            return default
+        if not value and required:
+            print("Error: This field is required.")
+            continue
+        return value
+
+
+def collect_int(prompt: str, default: int, minimum: int = 0, maximum: int = sys.maxsize) -> int:
+    while True:
+        raw = collect_string(prompt, default=str(default))
+        try:
+            value = int(raw)
+        except ValueError:
+            print("Error: Enter a whole number.")
+            continue
+        if value < minimum or value > maximum:
+            print(f"Error: Enter a value between {minimum} and {maximum}.")
+            continue
+        return value
+
+
+def collect_confirm(prompt: str, default: bool = True) -> bool:
+    suffix = "Y/n" if default else "y/N"
+    while True:
+        try:
+            value = input(f"{prompt} ({suffix}): ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\nSetup cancelled.")
+            sys.exit(1)
+        if not value:
+            return default
+        if value in {"y", "yes"}:
+            return True
+        if value in {"n", "no"}:
+            return False
+        print("Please enter 'y' or 'n'.")
+
+
+def collect_list(prompt: str, required: bool = True, default: str = "", minimum: int = 0) -> List[str]:
+    while True:
+        raw = collect_string(f"{prompt} (comma-separated)", required=required, default=default)
+        items = [normalize_spaces(item) for item in raw.split(",") if normalize_spaces(item)]
+        needed = minimum if minimum > 0 else (1 if required else 0)
+        if len(items) < needed:
+            print(f"Error: At least {needed} item(s) required.")
+            continue
+        return items
+
+
+# ============================================================
+# CONFIG MANAGEMENT
+# ============================================================
+
+
+def save_config(config: ModConfig, output_dir: Path) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    config_path = output_dir / "builder_config.json"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix="builder_config_",
+        suffix=".tmp",
+        dir=str(output_dir),
+    )
+    tmp_path = Path(tmp_name)
+    os.close(fd)
+
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+            json.dump(asdict(config), fh, indent=2)
+        tmp_path.replace(config_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    return config_path
+
+
+def load_config(config_path: Path) -> ModConfig:
+    with config_path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    loaded_version = data.get("config_version", 1)
+    if loaded_version > CURRENT_CONFIG_VERSION:
+        print(
+            f"Warning: Config version {loaded_version} is newer than this tool version "
+            f"{CURRENT_CONFIG_VERSION}. Unknown fields may be ignored."
+        )
+
+    known_fields = set(ModConfig.__dataclass_fields__.keys())
+    data = {k: v for k, v in data.items() if k in known_fields}
+    data["units"] = _safe_load_rows(UniqueUnit, data.get("units", []), "unit")
+    data["buildings"] = _safe_load_rows(UniqueBuilding, data.get("buildings", []), "building")
+    data["leader_flavors"] = _safe_load_rows(LeaderFlavor, data.get("leader_flavors", []), "leader_flavor")
+    data.setdefault("config_version", CURRENT_CONFIG_VERSION)
+
+    return ModConfig(**data)
+
+
+# ============================================================
+# FILE HELPERS
+# ============================================================
+
+
+def build_folder_tree(output_root: Path) -> None:
+    dirs = (
+        "XML/Civilizations",
+        "XML/Leaders",
+        "XML/GameInfo",
+        "SQL/Units",
+        "SQL/Buildings",
+        "Lua",
+        "Text",
+        "Art",
+        "Support",
+    )
+    for directory in dirs:
+        (output_root / directory).mkdir(parents=True, exist_ok=True)
+
+
+def write_text_file(path: Path, content: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    final_content = content.rstrip() + "\n"
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(final_content)
+    return generate_md5(final_content)
+
+
+def classify_action(rel_path: str) -> str:
+    lower = rel_path.lower()
+    if lower.startswith("text/"):
+        return "UpdateText"
+    if lower.endswith(".xml") or lower.endswith(".sql"):
+        return "UpdateDatabase"
+    if lower.endswith(".lua"):
+        return "InGameUIAddin"
+    return "None"
+
+
+# ============================================================
+# DERIVED IDS
+# ============================================================
+
+
+def civ_type(config: ModConfig) -> str:
+    return make_db_tag("CIVILIZATION", config.civ_name)
+
+
+def leader_type(config: ModConfig) -> str:
+    return make_db_tag("LEADER", config.leader_name)
+
+
+def trait_type(config: ModConfig) -> str:
+    return make_db_tag("TRAIT", config.trait_name)
+
+
+def player_color_type(config: ModConfig) -> str:
+    return make_db_tag("PLAYERCOLOR", config.civ_name)
+
+
+# ============================================================
+# RENDERERS
+# ============================================================
+
+
+def render_readme(config: ModConfig) -> str:
+    return f"""# {config.mod_name}
+
+**Author:** {config.author}
+
+{config.description}
+
+## What this generator created
+- Core civilization XML scaffold
+- Leader and trait definitions with BNW linkage tables
+- Player color scaffold
+- Localization text keys
+- SQL clone scaffolds for unique replacements
+- Optional Lua scaffold for complex behavior
+
+## Important follow-up work
+- Replace placeholder art and atlases
+- Implement actual gameplay effects for the trait and uniques
+- Review clone SQL and add custom balance changes
+- Test in-game with Database.log and Lua.log enabled
+
+## AI flavor note
+The default flavor profile starts neutral at 5 across all flavor categories.
+That is safe as a scaffold, but it produces a strategically generic AI until you customize it.
+
+## Lua note
+This generator assumes the generated Lua file is a single in-game addin entry point.
+If you later add utility include files, do not register every Lua file as an addin.
+
+## MD5 note
+If you manually edit generated files after creation, regenerate the .modinfo so MD5 hashes stay in sync.
+"""
+
+
+def render_design_notes(config: ModConfig) -> str:
+    unit_lines = "\n".join(
+        f"- UU: {u.name} | Replaces {u.replaces_class} | Base clone {u.base_type}"
+        for u in config.units
+    ) or "- None"
+    building_lines = "\n".join(
+        f"- UB: {b.name} | Replaces {b.replaces_class} | Base clone {b.base_type}"
+        for b in config.buildings
+    ) or "- None"
+
+    return f"""# Design Notes: {config.civ_name}
+
+## Identity
+- Civilization: {config.civ_name}
+- Adjective: {config.civ_adjective}
+- Capital: {config.capital_name}
+- Leader: {config.leader_name}
+- Trait: {config.trait_name}
+- Trait trigger: {config.trait_trigger}
+- Trait requires Lua: {'Yes' if config.trait_requires_lua else 'No'}
+- Start region priority: {config.start_region_priority or 'None'}
+- Start along ocean: {'Yes' if config.start_along_ocean else 'No'}
+
+## Unique Units
+{unit_lines}
+
+## Unique Buildings
+{building_lines}
+
+## Manual TODOs
+- Replace placeholder art tags and atlases
+- Add final balance values to SQL clone outputs
+- Add any support-table overrides for custom effects
+- Implement Lua logic if the trait or uniques need scripting
+"""
+
+
+def render_player_colors_xml(config: ModConfig) -> str:
+    color_tag_dark = f"COLOR_{player_color_type(config)}_PRIMARY"
+    color_tag_light = f"COLOR_{player_color_type(config)}_SECONDARY"
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<GameData>
+    <Colors>
+        <Row><Type>{color_tag_dark}</Type><Red>0.20</Red><Green>0.40</Green><Blue>0.80</Blue><Alpha>1.0</Alpha></Row>
+        <Row><Type>{color_tag_light}</Type><Red>0.80</Red><Green>0.85</Green><Blue>0.95</Blue><Alpha>1.0</Alpha></Row>
+    </Colors>
+    <PlayerColors>
+        <Row>
+            <Type>{player_color_type(config)}</Type>
+            <PrimaryColor>{color_tag_dark}</PrimaryColor>
+            <SecondaryColor>{color_tag_light}</SecondaryColor>
+            <TextColor>COLOR_PLAYER_WHITE_TEXT</TextColor>
+        </Row>
+    </PlayerColors>
+</GameData>
+"""
+
+
+def render_civ_xml(config: ModConfig) -> str:
+    all_cities = [config.capital_name] + [c for c in config.city_names if c != config.capital_name]
+    city_rows = "\n".join(
+        f'        <Row><CivilizationType>{civ_type(config)}</CivilizationType><CityName>{make_txt_key("CITY", config.civ_name, str(i))}</CityName></Row>'
+        for i, _ in enumerate(all_cities)
+    )
+    spy_rows = "\n".join(
+        f'        <Row><CivilizationType>{civ_type(config)}</CivilizationType><SpyName>{make_txt_key("SPY", config.civ_name, str(i))}</SpyName></Row>'
+        for i, _ in enumerate(config.spy_names)
+    )
+
+    start_region_xml = ""
+    if config.start_region_priority:
+        start_region_xml = (
+            "\n    <Civilization_Start_Region_Priority>\n"
+            f"        <Row><CivilizationType>{civ_type(config)}</CivilizationType><RegionType>{config.start_region_priority}</RegionType></Row>\n"
+            "    </Civilization_Start_Region_Priority>"
+        )
+
+    start_ocean_xml = ""
+    if config.start_along_ocean:
+        start_ocean_xml = (
+            "\n    <Civilization_Start_Along_Ocean>\n"
+            f"        <Row><CivilizationType>{civ_type(config)}</CivilizationType><StartAlongOcean>true</StartAlongOcean></Row>\n"
+            "    </Civilization_Start_Along_Ocean>"
+        )
+
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<GameData>
+    <Civilizations>
+        <Row>
+            <Type>{civ_type(config)}</Type>
+            <Description>{make_txt_key("CIV", config.civ_name, "DESC")}</Description>
+            <ShortDescription>{make_txt_key("CIV", config.civ_name, "SHORT_DESC")}</ShortDescription>
+            <Adjective>{make_txt_key("CIV", config.civ_name, "ADJECTIVE")}</Adjective>
+            <Civilopedia>{make_txt_key("CIV", config.civ_name, "PEDIA")}</Civilopedia>
+            <CivilopediaTag>{make_txt_key("CIV", config.civ_name)}</CivilopediaTag>
+            <DefaultPlayerColor>{player_color_type(config)}</DefaultPlayerColor>
+            <ArtDefineTag>[REPLACE_WITH_ART_DEF]</ArtDefineTag>
+            <ArtStyleType>ARTSTYLE_EUROPEAN</ArtStyleType>
+            <ArtStyleSuffix>_EURO</ArtStyleSuffix>
+            <ArtStylePrefix>EUROPEAN </ArtStylePrefix>
+            <PortraitIndex>0</PortraitIndex>
+            <IconAtlas>[REPLACE_WITH_CIV_ATLAS]</IconAtlas>
+            <AlphaIconAtlas>[REPLACE_WITH_ALPHA_ATLAS]</AlphaIconAtlas>
+            <MapImage>MapImagePlaceholder.dds</MapImage>
+            <DawnOfManQuote>{make_txt_key("CIV", config.civ_name, "DOM")}</DawnOfManQuote>
+            <DawnOfManImage>DOMImagePlaceholder.dds</DawnOfManImage>
+        </Row>
+    </Civilizations>
+
+    <Civilization_Leaders>
+        <Row><CivilizationType>{civ_type(config)}</CivilizationType><LeaderheadType>{leader_type(config)}</LeaderheadType></Row>
+    </Civilization_Leaders>
+
+    <Civilization_CityNames>
+{city_rows}
+    </Civilization_CityNames>
+
+    <Civilization_SpyNames>
+{spy_rows}
+    </Civilization_SpyNames>{start_region_xml}{start_ocean_xml}
+</GameData>
+"""
+
+
+def render_leader_xml(config: ModConfig) -> str:
+    flavor_rows = "\n".join(
+        f"        <Row><LeaderType>{leader_type(config)}</LeaderType><FlavorType>{flavor.flavor_type}</FlavorType><Flavor>{flavor.value}</Flavor></Row>"
+        for flavor in config.leader_flavors
+    )
+
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<GameData>
+    <Leaders>
+        <Row>
+            <Type>{leader_type(config)}</Type>
+            <Description>{make_txt_key("LEADER", config.leader_name, "DESC")}</Description>
+            <Civilopedia>{make_txt_key("LEADER", config.leader_name, "PEDIA")}</Civilopedia>
+            <CivilopediaTag>{make_txt_key("LEADER", config.leader_name)}</CivilopediaTag>
+            <ArtDefineTag>LeaderScenePlaceholder.xml</ArtDefineTag>
+            <VictoryCompetitiveness>5</VictoryCompetitiveness>
+            <WonderCompetitiveness>5</WonderCompetitiveness>
+            <MinorCivCompetitiveness>5</MinorCivCompetitiveness>
+            <Boldness>5</Boldness>
+            <DiploBalance>5</DiploBalance>
+            <WarmongerHate>5</WarmongerHate>
+            <DenounceWillingness>5</DenounceWillingness>
+            <DoFWillingness>5</DoFWillingness>
+            <Loyalty>5</Loyalty>
+            <NeedToBuy>5</NeedToBuy>
+            <Chatter>5</Chatter>
+            <Forgiveness>5</Forgiveness>
+            <FriendlyWillingness>5</FriendlyWillingness>
+            <DeceptiveWillingness>5</DeceptiveWillingness>
+            <GuardedWillingness>5</GuardedWillingness>
+            <AfraidWillingness>5</AfraidWillingness>
+            <HostileWillingness>5</HostileWillingness>
+            <PortraitIndex>0</PortraitIndex>
+            <IconAtlas>[REPLACE_WITH_LEADER_ATLAS]</IconAtlas>
+        </Row>
+    </Leaders>
+
+    <Leader_Traits>
+        <Row><LeaderType>{leader_type(config)}</LeaderType><TraitType>{trait_type(config)}</TraitType></Row>
+    </Leader_Traits>
+
+    <Leader_Flavors>
+{flavor_rows}
+    </Leader_Flavors>
+</GameData>
+"""
+
+
+def render_trait_xml(config: ModConfig) -> str:
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<GameData>
+    <Traits>
+        <Row>
+            <Type>{trait_type(config)}</Type>
+            <Description>{make_txt_key("TRAIT", config.trait_name, "DESC")}</Description>
+            <ShortDescription>{make_txt_key("TRAIT", config.trait_name, "SHORT_DESC")}</ShortDescription>
+        </Row>
+    </Traits>
+</GameData>
+"""
+
+
+def render_units_sql(config: ModConfig) -> str:
+    if not config.units:
+        return ""
+
+    blocks: List[str] = [
+        "-- Unique Unit clone scaffold",
+        "-- Review each block and add any balance or art overrides you need.",
+        "",
+    ]
+
+    for unit in config.units:
+        unit_type_tag = make_db_tag("UNIT", unit.name)
+        blocks.extend(
+            [
+                f"-- {unit.name}",
+                "INSERT INTO Civilization_UnitClassOverrides (CivilizationType, UnitClassType, UnitType)",
+                f"VALUES ('{civ_type(config)}', '{quote_sql(unit.replaces_class)}', '{unit_type_tag}');",
+                "",
+                "INSERT INTO Units (Type, Class, PrereqTech, Combat, RangedCombat, Cost, FaithCost, RequiresFaithPurchaseEnabled, Moves, Immobile, Range, BaseSightRange, Domain, DefaultUnitAI, MilitarySupport, MilitaryProduction, Pillage, IgnoreBuildingDefense, Mechanized, Suicide, Capture, CombatClass, XPValueAttack, XPValueDefense, UnitArtInfo, UnitFlagAtlas, UnitFlagIconOffset, IconAtlas, PortraitIndex, MoveRate, Description, Civilopedia, Strategy, Help)",
+                "SELECT",
+                f"    '{unit_type_tag}', '{quote_sql(unit.replaces_class)}', PrereqTech, Combat, RangedCombat, Cost, FaithCost, RequiresFaithPurchaseEnabled, Moves, Immobile, Range, BaseSightRange, Domain, DefaultUnitAI, MilitarySupport, MilitaryProduction, Pillage, IgnoreBuildingDefense, Mechanized, Suicide, Capture, CombatClass, XPValueAttack, XPValueDefense, UnitArtInfo, UnitFlagAtlas, UnitFlagIconOffset, IconAtlas, PortraitIndex, MoveRate, '{make_txt_key('UNIT', unit.name, 'DESC')}', '{make_txt_key('UNIT', unit.name, 'PEDIA')}', '{make_txt_key('UNIT', unit.name, 'STRATEGY')}', '{make_txt_key('UNIT', unit.name, 'HELP')}'",
+                "FROM Units",
+                f"WHERE Type = '{quote_sql(unit.base_type)}';",
+                "",
+            ]
+        )
+
+        if unit.copy_ai_types:
+            blocks.extend(
+                [
+                    "INSERT INTO Unit_AITypes (UnitType, UnitAIType)",
+                    f"SELECT '{unit_type_tag}', UnitAIType FROM Unit_AITypes WHERE UnitType = '{quote_sql(unit.base_type)}';",
+                    "",
+                ]
+            )
+
+        if unit.copy_free_promotions:
+            blocks.extend(
+                [
+                    "INSERT INTO Unit_FreePromotions (UnitType, PromotionType)",
+                    f"SELECT '{unit_type_tag}', PromotionType FROM Unit_FreePromotions WHERE UnitType = '{quote_sql(unit.base_type)}';",
+                    "",
+                ]
+            )
+
+        if unit.copy_flavors:
+            blocks.extend(
+                [
+                    "INSERT INTO Unit_Flavors (UnitType, FlavorType, Flavor)",
+                    f"SELECT '{unit_type_tag}', FlavorType, Flavor FROM Unit_Flavors WHERE UnitType = '{quote_sql(unit.base_type)}';",
+                    "",
+                ]
+            )
+
+        if unit.copy_class_upgrades:
+            blocks.extend(
+                [
+                    "INSERT INTO Unit_ClassUpgrades (UnitType, UnitClassType)",
+                    f"SELECT '{unit_type_tag}', UnitClassType FROM Unit_ClassUpgrades WHERE UnitType = '{quote_sql(unit.base_type)}';",
+                    "",
+                ]
+            )
+
+        if unit.copy_resource_requirements:
+            blocks.extend(
+                [
+                    "INSERT INTO Unit_ResourceQuantityRequirements (UnitType, ResourceType, Cost)",
+                    f"SELECT '{unit_type_tag}', ResourceType, Cost FROM Unit_ResourceQuantityRequirements WHERE UnitType = '{quote_sql(unit.base_type)}';",
+                    "",
+                ]
+            )
+
+        blocks.append(f"-- TODO: Add custom stat, promotion, or art overrides for {unit_type_tag} below.")
+        blocks.append("")
+
+    return "\n".join(blocks)
+
+
+def render_buildings_sql(config: ModConfig) -> str:
+    if not config.buildings:
+        return ""
+
+    blocks: List[str] = [
+        "-- Unique Building clone scaffold",
+        "-- Review each block and add yield, specialist, defense, or prerequisite overrides you need.",
+        "",
+    ]
+
+    for building in config.buildings:
+        building_type_tag = make_db_tag("BUILDING", building.name)
+        blocks.extend(
+            [
+                f"-- {building.name}",
+                "INSERT INTO Civilization_BuildingClassOverrides (CivilizationType, BuildingClassType, BuildingType)",
+                f"VALUES ('{civ_type(config)}', '{quote_sql(building.replaces_class)}', '{building_type_tag}');",
+                "",
+                "INSERT INTO Buildings (Type, BuildingClass, Cost, GoldMaintenance, PrereqTech, Description, Civilopedia, Help, Strategy, ArtDefineTag, MinAreaSize, ConquestProb, HurryCostModifier, AdvancedStartCost, IconAtlas, PortraitIndex, SpecialistType, SpecialistCount, GreatPeopleRateChange, Happiness, UnmoddedHappiness, Defense, ExtraCityHitPoints, AllowsRangeStrike, FoodKept, Airlift, NukeModifier, Experience, FreeExperience, GreatWorkCount, NeverCapture, NukeImmune, Water, River, FreshWater, Mountain, NearbyMountainRequired, Flat, NoOccupiedUnhappiness, UnhappinessModifier, SpecialistExtraCulture, BorderObstacle, TeamShare, WaterTileDamage, ExtraLuxuries, FreePolicies, OneShotTourism, OneShotTourismPercentOthers, InstantBorderRadius, DiplomaticVotes, ExtraLeagueVotes, FreeSpy, GlobalPopulationChange, EspionageModifier, GlobalEspionageModifier)",
+                "SELECT",
+                f"    '{building_type_tag}', '{quote_sql(building.replaces_class)}', Cost, GoldMaintenance, PrereqTech, '{make_txt_key('BUILDING', building.name, 'DESC')}', '{make_txt_key('BUILDING', building.name, 'PEDIA')}', '{make_txt_key('BUILDING', building.name, 'HELP')}', '{make_txt_key('BUILDING', building.name, 'STRATEGY')}', ArtDefineTag, MinAreaSize, ConquestProb, HurryCostModifier, AdvancedStartCost, IconAtlas, PortraitIndex, SpecialistType, SpecialistCount, GreatPeopleRateChange, Happiness, UnmoddedHappiness, Defense, ExtraCityHitPoints, AllowsRangeStrike, FoodKept, Airlift, NukeModifier, Experience, FreeExperience, GreatWorkCount, NeverCapture, NukeImmune, Water, River, FreshWater, Mountain, NearbyMountainRequired, Flat, NoOccupiedUnhappiness, UnhappinessModifier, SpecialistExtraCulture, BorderObstacle, TeamShare, WaterTileDamage, ExtraLuxuries, FreePolicies, OneShotTourism, OneShotTourismPercentOthers, InstantBorderRadius, DiplomaticVotes, ExtraLeagueVotes, FreeSpy, GlobalPopulationChange, EspionageModifier, GlobalEspionageModifier",
+                "FROM Buildings",
+                f"WHERE Type = '{quote_sql(building.base_type)}';",
+                "",
+            ]
+        )
+
+        if building.copy_yield_changes:
+            blocks.extend(
+                [
+                    "INSERT INTO Building_YieldChanges (BuildingType, YieldType, Yield)",
+                    f"SELECT '{building_type_tag}', YieldType, Yield FROM Building_YieldChanges WHERE BuildingType = '{quote_sql(building.base_type)}';",
+                    "",
+                ]
+            )
+
+        if building.copy_flavors:
+            blocks.extend(
+                [
+                    "INSERT INTO Building_Flavors (BuildingType, FlavorType, Flavor)",
+                    f"SELECT '{building_type_tag}', FlavorType, Flavor FROM Building_Flavors WHERE BuildingType = '{quote_sql(building.base_type)}';",
+                    "",
+                ]
+            )
+
+        if building.copy_specialist_yields:
+            blocks.extend(
+                [
+                    "INSERT INTO Building_SpecialistYieldChangesLocal (BuildingType, SpecialistType, YieldType, Yield)",
+                    f"SELECT '{building_type_tag}', SpecialistType, YieldType, Yield FROM Building_SpecialistYieldChangesLocal WHERE BuildingType = '{quote_sql(building.base_type)}';",
+                    "",
+                ]
+            )
+
+        if building.copy_classes_needed_in_city:
+            blocks.extend(
+                [
+                    "INSERT INTO Building_ClassesNeededInCity (BuildingType, BuildingClassType)",
+                    f"SELECT '{building_type_tag}', BuildingClassType FROM Building_ClassesNeededInCity WHERE BuildingType = '{quote_sql(building.base_type)}';",
+                    "",
+                ]
+            )
+
+        blocks.append(f"-- TODO: Add custom yield, defense, happiness, or experience overrides for {building_type_tag} below.")
+        blocks.append("")
+
+    return "\n".join(blocks)
+
+
+def render_localization_xml(config: ModConfig) -> str:
+    rows: List[str] = []
+
+    def add_row(tag: str, text: str) -> None:
+        rows.append(f'        <Row Tag="{tag}"><Text>{escape_xml(text)}</Text></Row>')
+
+    add_row(make_txt_key("CIV", config.civ_name, "DESC"), config.civ_name)
+    add_row(make_txt_key("CIV", config.civ_name, "SHORT_DESC"), config.civ_name)
+    add_row(make_txt_key("CIV", config.civ_name, "ADJECTIVE"), config.civ_adjective)
+    add_row(make_txt_key("CIV", config.civ_name, "PEDIA"), f"The history of {config.civ_name}...")
+    add_row(make_txt_key("CIV", config.civ_name, "DOM"), f"Welcome, {config.leader_name}, leader of {config.civ_name}.")
+    add_row(make_txt_key("LEADER", config.leader_name, "DESC"), config.leader_name)
+    add_row(make_txt_key("LEADER", config.leader_name, "PEDIA"), f"The history of {config.leader_name}...")
+    add_row(make_txt_key("LEADER", config.leader_name, "TITLE"), config.leader_name)
+    add_row(make_txt_key("TRAIT", config.trait_name, "DESC"), config.trait_desc)
+    add_row(make_txt_key("TRAIT", config.trait_name, "SHORT_DESC"), config.trait_name)
+
+    all_cities = [config.capital_name] + [c for c in config.city_names if c != config.capital_name]
+    for i, city in enumerate(all_cities):
+        add_row(make_txt_key("CITY", config.civ_name, str(i)), city)
+
+    for i, spy in enumerate(config.spy_names):
+        add_row(make_txt_key("SPY", config.civ_name, str(i)), spy)
+
+    for unit in config.units:
+        add_row(make_txt_key("UNIT", unit.name, "DESC"), unit.name)
+        add_row(make_txt_key("UNIT", unit.name, "PEDIA"), f"History of the {unit.name}.")
+        add_row(make_txt_key("UNIT", unit.name, "STRATEGY"), f"Strategy for using the {unit.name}.")
+        add_row(make_txt_key("UNIT", unit.name, "HELP"), unit.description)
+
+    for building in config.buildings:
+        add_row(make_txt_key("BUILDING", building.name, "DESC"), building.name)
+        add_row(make_txt_key("BUILDING", building.name, "PEDIA"), f"History of the {building.name}.")
+        add_row(make_txt_key("BUILDING", building.name, "STRATEGY"), f"Strategy for building the {building.name}.")
+        add_row(make_txt_key("BUILDING", building.name, "HELP"), building.description)
+
+    joined_rows = "\n".join(rows)
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<GameData>
+    <Language_en_US>
+{joined_rows}
+    </Language_en_US>
+</GameData>
+"""
+
+
+def render_lua_stub(config: ModConfig) -> str:
+    sections = [
+        f"-- {config.mod_name}",
+        f"-- Leader: {config.leader_name}",
+        f"-- Trait: {config.trait_name}",
+        f"local iCiv = GameInfoTypes['{civ_type(config)}']",
+        "",
+        "local function IsTargetCiv(player)",
+        "    return player and player:IsAlive() and player:GetCivilizationType() == iCiv",
+        "end",
+        "",
+    ]
+
+    if config.trait_requires_lua:
+        sections.extend(
+            [
+                f"-- Trigger hint: {config.trait_trigger}",
+                "function OnPlayerDoTurn(iPlayer)",
+                "    local pPlayer = Players[iPlayer]",
+                "    if not IsTargetCiv(pPlayer) then return end",
+                "    -- TODO: Implement trait-specific logic here.",
+                "    -- TODO: Add save utils if you need persistent state.",
+                "end",
+                "GameEvents.PlayerDoTurn.Add(OnPlayerDoTurn)",
+                "",
+            ]
+        )
+
+    if config.units:
+        sections.extend(
+            [
+                "-- TODO: Add unit-specific hooks if any UU needs scripted behavior.",
+                "-- Example candidates: UnitSetXY, CombatEnded, PlayerCanTrain.",
+                "",
+            ]
+        )
+
+    if config.buildings:
+        sections.extend(
+            [
+                "-- TODO: Add building-specific hooks if any UB needs scripted behavior.",
+                "-- Example candidates: CityConstructed, PlayerDoTurn, CityCanConstruct.",
+                "",
+            ]
+        )
+
+    if not config.trait_requires_lua and not config.units and not config.buildings:
+        sections.append("-- No scripted behavior requested yet.")
+
+    return "\n".join(sections)
+
+
+def render_modinfo(config: ModConfig, registry: List[Tuple[str, str, str]]) -> str:
+    files_xml: List[str] = []
+    actions_xml: List[str] = []
+    entry_points: List[str] = []
+
+    for rel_path, md5_hash, action in registry:
+        clean_path = rel_path.replace("\\", "/")
+        needs_import = clean_path.startswith("Art/") or clean_path.endswith(".dds")
+        import_flag = "1" if needs_import else "0"
+        files_xml.append(f'    <File md5="{md5_hash}" import="{import_flag}">{clean_path}</File>')
+
+        if action == "UpdateDatabase":
+            actions_xml.append(f"      <UpdateDatabase>{clean_path}</UpdateDatabase>")
+        elif action == "UpdateText":
+            actions_xml.append(f"      <UpdateText>{clean_path}</UpdateText>")
+        elif action == "InGameUIAddin":
+            entry_points.append(
+                "\n".join(
+                    [
+                        f'    <EntryPoint type="InGameUIAddin" file="{clean_path}">',
+                        f"      <Name>{clean_path}</Name>",
+                        "      <Description>Gameplay Script</Description>",
+                        "    </EntryPoint>",
+                    ]
+                )
+            )
+
+    files_str = "\n".join(files_xml)
+    actions_str = "\n".join(actions_xml)
+    entry_str = "\n".join(entry_points) if entry_points else "    "
+
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<Mod id="{config.mod_id}" version="1">
+  <Properties>
+    <Name>{escape_xml(config.mod_name)}</Name>
+    <Teaser>{escape_xml(config.description)}</Teaser>
+    <Description>{escape_xml(config.description)}</Description>
+    <Authors>{escape_xml(config.author)}</Authors>
+    <HideSetupGame>0</HideSetupGame>
+    <AffectsSavedGames>1</AffectsSavedGames>
+    <SupportsSinglePlayer>1</SupportsSinglePlayer>
+    <SupportsMultiplayer>1</SupportsMultiplayer>
+    <SupportsHotSeat>1</SupportsHotSeat>
+    <SupportsMac>1</SupportsMac>
+  </Properties>
+  <Dependencies />
+  <References />
+  <Blocks />
+  <Files>
+{files_str}
+  </Files>
+  <Actions>
+    <OnModActivated>
+{actions_str}
+    </OnModActivated>
+  </Actions>
+  <EntryPoints>
+{entry_str}
+  </EntryPoints>
+</Mod>
+"""
+
+
+# ============================================================
+# VALIDATION
+# ============================================================
+
+
+def collect_expected_txt_keys(config: ModConfig) -> List[str]:
+    keys = [
+        make_txt_key("CIV", config.civ_name, "DESC"),
+        make_txt_key("CIV", config.civ_name, "SHORT_DESC"),
+        make_txt_key("CIV", config.civ_name, "ADJECTIVE"),
+        make_txt_key("CIV", config.civ_name, "PEDIA"),
+        make_txt_key("CIV", config.civ_name, "DOM"),
+        make_txt_key("LEADER", config.leader_name, "DESC"),
+        make_txt_key("LEADER", config.leader_name, "PEDIA"),
+        make_txt_key("LEADER", config.leader_name, "TITLE"),
+        make_txt_key("TRAIT", config.trait_name, "DESC"),
+        make_txt_key("TRAIT", config.trait_name, "SHORT_DESC"),
+    ]
+
+    all_cities = [config.capital_name] + [c for c in config.city_names if c != config.capital_name]
+    keys.extend(make_txt_key("CITY", config.civ_name, str(i)) for i, _ in enumerate(all_cities))
+    keys.extend(make_txt_key("SPY", config.civ_name, str(i)) for i, _ in enumerate(config.spy_names))
+
+    for unit in config.units:
+        keys.extend(
+            [
+                make_txt_key("UNIT", unit.name, "DESC"),
+                make_txt_key("UNIT", unit.name, "PEDIA"),
+                make_txt_key("UNIT", unit.name, "STRATEGY"),
+                make_txt_key("UNIT", unit.name, "HELP"),
+            ]
+        )
+
+    for building in config.buildings:
+        keys.extend(
+            [
+                make_txt_key("BUILDING", building.name, "DESC"),
+                make_txt_key("BUILDING", building.name, "PEDIA"),
+                make_txt_key("BUILDING", building.name, "STRATEGY"),
+                make_txt_key("BUILDING", building.name, "HELP"),
+            ]
+        )
+
+    return keys
+
+
+def extract_localization_tags(localization_xml: str) -> List[str]:
+    return re.findall(r'<Row Tag="([^"]+)"', localization_xml)
+
+
+def validate_config(config: ModConfig) -> List[str]:
+    issues: List[str] = []
+
+    try:
+        validate_ascii_identifier_source("Civilization name", config.civ_name)
+        validate_ascii_identifier_source("Leader name", config.leader_name)
+        validate_ascii_identifier_source("Trait name", config.trait_name)
+        derived = [civ_type(config), leader_type(config), trait_type(config), player_color_type(config)]
+        if any(len(value.split("_", 1)[-1]) < 2 for value in derived):
+            issues.append("CRITICAL: One or more derived DB identifiers are too short to be trustworthy.")
+    except ValueError as exc:
+        issues.append(f"CRITICAL: {exc}")
+
+    if not config.mod_name.strip():
+        issues.append("CRITICAL: Mod name is empty.")
+    if not config.civ_name.strip():
+        issues.append("CRITICAL: Civilization name is empty.")
+    if not config.leader_name.strip():
+        issues.append("CRITICAL: Leader name is empty.")
+    if not config.capital_name.strip():
+        issues.append("CRITICAL: Capital name is empty.")
+
+    if config.mod_id:
+        try:
+            uuid.UUID(config.mod_id)
+        except ValueError:
+            issues.append(
+                "CRITICAL: mod_id is not a valid UUID. Civ V requires a properly formatted GUID."
+            )
+    else:
+        issues.append("CRITICAL: mod_id is empty.")
+
+    db_types = [
+        civ_type(config),
+        leader_type(config),
+        trait_type(config),
+        *(make_db_tag("UNIT", u.name) for u in config.units),
+        *(make_db_tag("BUILDING", b.name) for b in config.buildings),
+    ]
+    if len(db_types) != len(set(db_types)):
+        issues.append("CRITICAL: Duplicate database TYPE identifiers detected.")
+
+    unit_classes = [u.replaces_class for u in config.units]
+    if len(unit_classes) != len(set(unit_classes)):
+        issues.append("CRITICAL: Two or more unique units replace the same UNITCLASS_.")
+
+    building_classes = [b.replaces_class for b in config.buildings]
+    if len(building_classes) != len(set(building_classes)):
+        issues.append("CRITICAL: Two or more unique buildings replace the same BUILDINGCLASS_.")
+
+    flavor_names = [f.flavor_type for f in config.leader_flavors]
+    if len(flavor_names) != len(set(flavor_names)):
+        issues.append("MAJOR: Duplicate leader flavor rows detected.")
+
+    bad_flavors = [f.flavor_type for f in config.leader_flavors if f.flavor_type not in VALID_FLAVOR_TYPES]
+    if bad_flavors:
+        issues.append(f"MAJOR: Unrecognized leader flavor types detected: {', '.join(sorted(set(bad_flavors)))}")
+
+    for unit in config.units:
+        if not unit.replaces_class.startswith("UNITCLASS_"):
+            issues.append(f"MAJOR: Unit '{unit.name}' replacement class should start with UNITCLASS_.")
+        if not unit.base_type.startswith("UNIT_"):
+            issues.append(f"MAJOR: Unit '{unit.name}' base type should start with UNIT_.")
+
+    for building in config.buildings:
+        if not building.replaces_class.startswith("BUILDINGCLASS_"):
+            issues.append(f"MAJOR: Building '{building.name}' replacement class should start with BUILDINGCLASS_.")
+        if not building.base_type.startswith("BUILDING_"):
+            issues.append(f"MAJOR: Building '{building.name}' base type should start with BUILDING_.")
+
+    if config.start_region_priority and not config.start_region_priority.startswith("REGION_"):
+        issues.append("MAJOR: Start region priority should start with REGION_.")
+
+    if config.trait_requires_lua and not config.use_lua:
+        issues.append("MAJOR: Trait is marked as requiring Lua, but Lua generation is disabled.")
+
+    if not config.trait_trigger.strip():
+        issues.append("MINOR: trait_trigger is empty. The trait will have no trigger description.")
+
+    return issues
+
+
+def validate_rendered_outputs(
+    config: ModConfig,
+    rendered: Dict[str, str],
+    registry: List[Tuple[str, str, str]],
+    output_root: Path,
+) -> List[str]:
+    issues: List[str] = []
+
+    for rel_path, _, _ in registry:
+        if not (output_root / rel_path).exists():
+            issues.append(f"CRITICAL: Registered file missing on disk: {rel_path}")
+
+    expected_keys = list(collect_expected_txt_keys(config))
+    if len(expected_keys) != len(set(expected_keys)):
+        issues.append("CRITICAL: Duplicate TXT_KEY values were generated before localization write.")
+
+    localization = rendered.get("Text/GameText_EN.xml", "")
+    actual_keys = set(extract_localization_tags(localization))
+    missing_keys = sorted(set(expected_keys) - actual_keys)
+    if missing_keys:
+        preview = ", ".join(missing_keys[:10])
+        suffix = " ..." if len(missing_keys) > 10 else ""
+        issues.append(f"CRITICAL: Missing localization keys: {preview}{suffix}")
+
+    for rel_path, content in rendered.items():
+        if rel_path.startswith(("XML/", "SQL/", "Lua/", "Text/")) and any(
+            pattern.search(content) for pattern in PLACEHOLDER_PATTERNS
+        ):
+            issues.append(f"MINOR: Placeholder tokens remain in {rel_path}. Replace them before release.")
+
+    registered_paths = {path for path, _, _ in registry}
+    for rel_path in rendered:
+        if rel_path.startswith(("XML/", "SQL/", "Lua/", "Text/")) and rel_path not in registered_paths and not rel_path.endswith(".modinfo"):
+            issues.append(f"CRITICAL: Rendered content was written but not registered in manifest: {rel_path}")
+
+    required_paths = {
+        f"XML/Civilizations/Civ_{sanitize_for_filename(config.civ_name)}.xml",
+        f"XML/Leaders/Leader_{sanitize_for_filename(config.leader_name)}.xml",
+        f"XML/Civilizations/Trait_{sanitize_for_filename(config.trait_name)}.xml",
+        "XML/GameInfo/PlayerColors.xml",
+        "Text/GameText_EN.xml",
+    }
+    for required_path in required_paths:
+        if required_path not in rendered:
+            issues.append(f"CRITICAL: Required output missing from rendered set: {required_path}")
+
+    modinfo = rendered.get(modinfo_key(config), "")
+    if '<UpdateText>Text/GameText_EN.xml</UpdateText>' not in modinfo:
+        issues.append("CRITICAL: .modinfo is missing UpdateText for localization.")
+    if '<UpdateDatabase>XML/GameInfo/PlayerColors.xml</UpdateDatabase>' not in modinfo:
+        issues.append("CRITICAL: .modinfo is missing the PlayerColors XML action.")
+    if config.use_lua and '<EntryPoint type="InGameUIAddin" file="Lua/CoreScript.lua">' not in modinfo:
+        issues.append("CRITICAL: .modinfo is missing the Lua entry point.")
+
+    return issues
+
+
+def print_report(title: str, issues: Iterable[str]) -> None:
+    issues = list(issues)
+    print(f"\n=== {title} ===")
+    if not issues:
+        print("No issues found.")
+        return
+    for issue in issues:
+        print(f"- {issue}")
+
+
+# ============================================================
+# ORCHESTRATION
+# ============================================================
+
+
+def build_default_flavors() -> List[LeaderFlavor]:
+    return [LeaderFlavor(flavor_type=name, value=value) for name, value in DEFAULT_FLAVORS]
+
+
+def maybe_customize_flavors(defaults: List[LeaderFlavor]) -> List[LeaderFlavor]:
+    if not collect_confirm("Customize leader flavors now?", default=False):
+        return defaults
+
+    updated: List[LeaderFlavor] = []
+    for flavor in defaults:
+        value = collect_int(flavor.flavor_type, default=flavor.value, minimum=0, maximum=20)
+        updated.append(LeaderFlavor(flavor_type=flavor.flavor_type, value=value))
+    return updated
+
+
+def gather_new_config() -> ModConfig:
+    mod_name = collect_string("Enter Mod Name")
+    author = collect_string("Enter Author Name")
+    description = collect_string("Enter Mod Description", required=False, default="A custom civilization mod.")
+    civ_name = collect_string("Enter Civilization Name")
+    civ_adjective = collect_string("Enter Civilization Adjective")
+    capital_name = collect_string("Enter Capital City Name")
+    leader_name = collect_string("Enter Leader Name")
+    trait_name = collect_string("Enter Trait Name")
+    trait_desc = collect_string("Enter Trait Description")
+    trait_trigger = collect_string("Enter Trait Trigger hint", required=False, default="Start of Turn")
+    trait_requires_lua = collect_confirm("Does the trait require Lua?", default=False)
+    start_region_priority = collect_string("Enter Start Region Priority token", required=False)
+    start_along_ocean = collect_confirm("Should the civ start along the ocean?", default=False)
+
+    city_names = collect_list(
+        "Enter Additional City Names",
+        required=False,
+        default=f"{civ_name} City 2, {civ_name} City 3",
+        minimum=0,
+    )
+    spy_names = collect_list(
+        "Enter Spy Names",
+        required=False,
+        default="Agent Alpha, Agent Beta",
+        minimum=0,
+    )
+
+    units: List[UniqueUnit] = []
+    while collect_confirm("Add a Unique Unit?", default=False):
+        name = collect_string("  Unit Name")
+        replaces_class = collect_string("  Replaces Class", default="UNITCLASS_WARRIOR").upper()
+        base_type = collect_string("  Base Game Type to Clone", default="UNIT_WARRIOR").upper()
+        description_text = collect_string("  Brief mechanical description")
+
+        if not replaces_class.startswith("UNITCLASS_"):
+            print("Error: Unit replacement class must start with UNITCLASS_.")
+            continue
+        if not base_type.startswith("UNIT_"):
+            print("Error: Unit base type must start with UNIT_.")
+            continue
+
+        units.append(
+            UniqueUnit(
+                name=name,
+                replaces_class=replaces_class,
+                base_type=base_type,
+                description=description_text,
+            )
+        )
+
+    buildings: List[UniqueBuilding] = []
+    while collect_confirm("Add a Unique Building?", default=False):
+        name = collect_string("  Building Name")
+        replaces_class = collect_string("  Replaces Class", default="BUILDINGCLASS_MONUMENT").upper()
+        base_type = collect_string("  Base Game Type to Clone", default="BUILDING_MONUMENT").upper()
+        description_text = collect_string("  Brief mechanical description")
+
+        if not replaces_class.startswith("BUILDINGCLASS_"):
+            print("Error: Building replacement class must start with BUILDINGCLASS_.")
+            continue
+        if not base_type.startswith("BUILDING_"):
+            print("Error: Building base type must start with BUILDING_.")
+            continue
+
+        buildings.append(
+            UniqueBuilding(
+                name=name,
+                replaces_class=replaces_class,
+                base_type=base_type,
+                description=description_text,
+            )
+        )
+
+    use_lua = collect_confirm("Generate CoreScript.lua framework?", default=trait_requires_lua)
+    default_output = os.path.join(os.getcwd(), sanitize_for_filename(mod_name))
+    output_root = collect_string("Enter output folder path", default=default_output)
+
+    return ModConfig(
+        config_version=CURRENT_CONFIG_VERSION,
+        mod_name=mod_name,
+        author=author,
+        description=description,
+        mod_id=str(uuid.uuid4()),
+        civ_name=civ_name,
+        civ_adjective=civ_adjective,
+        capital_name=capital_name,
+        leader_name=leader_name,
+        trait_name=trait_name,
+        trait_desc=trait_desc,
+        trait_trigger=trait_trigger,
+        trait_requires_lua=trait_requires_lua,
+        start_region_priority=start_region_priority.upper(),
+        start_along_ocean=start_along_ocean,
+        city_names=city_names,
+        spy_names=spy_names,
+        units=units,
+        buildings=buildings,
+        leader_flavors=maybe_customize_flavors(build_default_flavors()),
+        use_lua=use_lua,
+        output_root=output_root,
+    )
+
+
+def render_all(config: ModConfig) -> Dict[str, str]:
+    rendered: Dict[str, str] = {}
+    rendered["README.md"] = render_readme(config)
+    rendered["Support/DesignNotes.md"] = render_design_notes(config)
+    rendered["XML/GameInfo/PlayerColors.xml"] = render_player_colors_xml(config)
+    rendered[f"XML/Civilizations/Civ_{sanitize_for_filename(config.civ_name)}.xml"] = render_civ_xml(config)
+    rendered[f"XML/Leaders/Leader_{sanitize_for_filename(config.leader_name)}.xml"] = render_leader_xml(config)
+    rendered[f"XML/Civilizations/Trait_{sanitize_for_filename(config.trait_name)}.xml"] = render_trait_xml(config)
+
+    if config.units:
+        rendered["SQL/Units/Units.sql"] = render_units_sql(config)
+    if config.buildings:
+        rendered["SQL/Buildings/Buildings.sql"] = render_buildings_sql(config)
+
+    rendered["Text/GameText_EN.xml"] = render_localization_xml(config)
+
+    if config.use_lua:
+        rendered["Lua/CoreScript.lua"] = render_lua_stub(config)
+
+    return rendered
+
+
+def commit_outputs(
+    config: ModConfig,
+    rendered: Dict[str, str],
+    output_root: Path,
+) -> Tuple[List[Tuple[str, str, str]], Dict[str, str]]:
+    registry: List[Tuple[str, str, str]] = []
+    written: Dict[str, str] = {}
+
+    for rel_path, content in rendered.items():
+        md5 = write_text_file(output_root / rel_path, content)
+        action = classify_action(rel_path)
+        if action != "None":
+            registry.append((rel_path, md5, action))
+        written[rel_path] = content
+        print(f"[Wrote] {rel_path} ({action})")
+
+    modinfo_content = render_modinfo(config, registry)
+    modinfo_md5 = write_text_file(output_root / modinfo_key(config), modinfo_content)
+    registry.append((modinfo_key(config), modinfo_md5, "None"))
+    written[modinfo_key(config)] = modinfo_content
+    print(f"[Wrote] {modinfo_key(config)} (manifest)")
+
+    return registry, written
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Civ V BNW mod scaffold generator v3.4")
+    parser.add_argument("--config", type=str, help="Path to builder_config.json")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    print("Civilization V Mod Builder - BNW v3.4\n")
+
+    if args.config:
+        config = load_config(Path(args.config))
+        print(f"Loaded config from: {args.config}")
+    elif collect_confirm("Load an existing builder_config.json?", default=False):
+        config_path = collect_string("Enter path to builder_config.json")
+        config = load_config(Path(config_path))
+        print(f"Loaded config from: {config_path}")
+    else:
+        config = gather_new_config()
+
+    preflight_issues = validate_config(config)
+    print_report("Preflight Validation", preflight_issues)
+
+    if not collect_confirm("Commit files to disk?", default=True):
+        print("Cancelled.")
+        return
+
+    output_root = Path(config.output_root)
+    build_folder_tree(output_root)
+    save_config(config, output_root)
+
+    rendered = render_all(config)
+    registry, written = commit_outputs(config, rendered, output_root)
+
+    post_issues = validate_rendered_outputs(config, written, registry, output_root)
+    print_report("Post-Generation Validation", post_issues)
+
+    print("\nGenerated identifiers:")
+    print(f"- Civilization Type: {civ_type(config)}")
+    print(f"- Leader Type: {leader_type(config)}")
+    print(f"- Trait Type: {trait_type(config)}")
+    print(f"- Output Folder: {output_root.resolve()}")
+
+    print("\nDone. Review placeholders, SQL clone blocks, and Lua TODOs before release.")
+
+
+if __name__ == "__main__":
+    main()
